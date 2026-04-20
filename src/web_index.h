@@ -205,6 +205,16 @@ const char index_html[] PROGMEM = R"rawliteral(
         </div>
 
         <div class="card">
+            <h2>5. WiFi Settings</h2>
+            <div id="wifiModeInfo" style="font-size:0.8rem; color:#888; margin-bottom:12px;"></div>
+            <div class="btn-group">
+                <input type="text" id="wifiSsid" placeholder="SSID" style="background:#111; border:1px solid #444; color:#fff; padding:10px; border-radius:4px; font-family:inherit; font-size:0.85rem;">
+                <input type="password" id="wifiPass" placeholder="Password" style="background:#111; border:1px solid #444; color:#fff; padding:10px; border-radius:4px; font-family:inherit; font-size:0.85rem;">
+                <button class="primary" onclick="saveWifi()">SAVE &amp; REBOOT</button>
+            </div>
+        </div>
+
+        <div class="card">
             <h2 data-i18n="sec_fw">3. Firmware Update</h2>
             <input type="file" id="hiddenFileInput" accept=".bin" style="display:none" onchange="onFileSelected(this)">
             <div class="btn-group">
