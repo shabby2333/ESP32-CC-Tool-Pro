@@ -31,7 +31,7 @@ const char javaScript[] PROGMEM = R"rawliteral(
       fetch('/api/lang').then(r=>r.json()).then(l => {
           translations = l; updateTexts(); 
           fetch('/api/pins').then(r=>r.json()).then(p => { espPins = p; updatePinoutView(); });
-          fetch('/api/system_info').then(r=>r.json()).then(info => { log("System IP: " + info.ip); autoConnect(); });
+          fetch('/api/system_info').then(r=>r.json()).then(info => { log("System IP: " + info.ip); loadWifiInfo(); autoConnect(); });
       }).catch(e=>{ log("Init Error: " + e); });
   };
 
@@ -484,6 +484,21 @@ function disassembleBlock(startAddr, bytes) {
   function cmd(action) { toggleAllButtons(true); log("CMD: " + action); fetch('/api/' + action).then(r=>r.text()).then(txt=>{ log("RES: " + txt); toggleAllButtons(false); }).catch(e=>{ log("Err: "+e); toggleAllButtons(false); }); }
 
   function autoConnect() { fetch('/api/init').then(r=>r.text()).then(txt => { getChipInfo(); }).catch(e => log("Auto-Connect: No response.")); }
+
+  function saveWifi() {
+    const ssid = document.getElementById('wifiSsid').value.trim();
+    const pass = document.getElementById('wifiPass').value;
+    if(!ssid) { log("WiFi: SSID cannot be empty."); return; }
+    const body = new URLSearchParams({ ssid, pass });
+    fetch('/api/save_wifi', { method: 'POST', body }).then(r=>r.text()).then(t=>{ log("WiFi: " + t); }).catch(e=>log("WiFi Err: "+e));
+  }
+
+  function loadWifiInfo() {
+    fetch('/api/system_info').then(r=>r.json()).then(info => {
+      const el = document.getElementById('wifiModeInfo');
+      if(el) el.innerText = "Mode: " + info.mode + "  |  IP: " + info.ip;
+    }).catch(()=>{});
+  }
 
   function getChipInfo() {
     toggleAllButtons(true); 

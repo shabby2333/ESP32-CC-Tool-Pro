@@ -11,7 +11,7 @@
 #include "web_lang.h"
 
 // --- HARDWARE CONFIG ---
-#define PIN_CC_CLK  4
+#define PIN_CC_CLK  4  // for m5stack atom s3 change this to pin 7 as pin 4 isn't usable
 #define PIN_CC_DATA 5
 #define PIN_CC_RST  6
 
