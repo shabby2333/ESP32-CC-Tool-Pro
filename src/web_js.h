@@ -14,7 +14,7 @@ const char javaScript[] PROGMEM = R"rawliteral(
 
 
   const targets = {
-    'std': { name: 'Standard', map: { data: 'P2.2 (Data)', clk: 'P2.1 (Clock)', rst: 'RESET_N', gnd: 'GND', vcc: 'VDD' } },
+    'std': { name: 'Standard', map: { data: 'P2.1 (DD)', clk: 'P2.2 (DC)', rst: 'RESET_N', gnd: 'GND', vcc: 'VDD (3.3V)' } },
     'chroma74': { name: 'Chroma 74', map: { data: 'TP3 (Data)', clk: 'TP5 (Clock)', rst: 'TP2 (Reset)', gnd: 'TP8 (GND)', vcc: 'TP4 (3.3V)' } }
   };
 
@@ -383,10 +383,10 @@ function disassembleBlock(startAddr, bytes) {
   function updatePinoutView() {
       const sel = document.getElementById('targetSelect'); if(!sel) return;
       const tg = targets[sel.value];
-      let html = `<div class="pin-row header"><span>ESP32</span><span>TARGET</span></div>`;
-      const row = (l,p,t) => `<div class="pin-row"><span class="esp-pin">GPIO ${p} (${l})</span><span class="target-pin">${t}</span></div>`;
-      html += row('Data',espPins.data,tg.map.data) + row('Clock',espPins.clk,tg.map.clk) + row('Reset',espPins.rst,tg.map.rst);
-      html += row('GND','GND',tg.map.gnd) + row('3.3V','3.3V',tg.map.vcc);
+      let html = `<div class="pin-row header"><span>${espPins.board || 'ESP32'}</span><span>TARGET</span></div>`;
+      const row = (pin,target) => `<div class="pin-row"><span class="esp-pin">${pin}</span><span class="target-pin">${target}</span></div>`;
+      html += row('GPIO ' + espPins.data + ' (DD)', tg.map.data) + row('GPIO ' + espPins.clk + ' (DC)', tg.map.clk) + row('GPIO ' + espPins.rst + ' (Reset)', tg.map.rst);
+      html += row('GND', tg.map.gnd) + row('3.3V', tg.map.vcc);
       document.getElementById('pinoutContainer').innerHTML = html;
   }
 
@@ -481,9 +481,30 @@ function disassembleBlock(startAddr, bytes) {
       });
   }
 
-  function cmd(action) { toggleAllButtons(true); log("CMD: " + action); fetch('/api/' + action).then(r=>r.text()).then(txt=>{ log("RES: " + txt); toggleAllButtons(false); }).catch(e=>{ log("Err: "+e); toggleAllButtons(false); }); }
+  function showChipError(error) {
+      document.getElementById('infoTableContainer').textContent = error.message;
+      document.getElementById('hexPreview').style.display = 'none';
+      const badge = document.getElementById('connStatus');
+      badge.innerText = t('conn_error');
+      badge.style.background = '#555';
+      log(error.message);
+      toggleAllButtons(false);
+  }
 
-  function autoConnect() { fetch('/api/init').then(r=>r.text()).then(txt => { getChipInfo(); }).catch(e => log("Auto-Connect: No response.")); }
+  async function cmd(action) {
+      toggleAllButtons(true);
+      log("CMD: " + action);
+      try {
+          const response = await fetch('/api/' + action);
+          const msg = await response.text();
+          if (!response.ok) throw new Error(msg);
+          log("RES: " + msg);
+          if (action === 'init' || action === 'erase_chip') getChipInfo();
+          else toggleAllButtons(false);
+      } catch (error) { showChipError(error); }
+  }
+
+  function autoConnect() { cmd('init'); }
 
   function saveWifi() {
     const ssid = document.getElementById('wifiSsid').value.trim();
@@ -505,17 +526,28 @@ function disassembleBlock(startAddr, bytes) {
     document.getElementById('infoTableContainer').innerHTML = "<p style='color:#888'>Reading Chip...</p>";
     document.getElementById('hexPreview').style.display = 'none';
     
-    fetch('/api/info').then(r=>r.json()).then(data => {
+    fetch('/api/info').then(async r => {
+        if (!r.ok) throw new Error(await r.text());
+        return r.json();
+    }).then(data => {
         let lockCol = data.locked ? "#ff1744" : "#00c853";
-        let statusText = data.locked ? "LOCKED" : "Verbunden";
+        let statusText = t(data.locked ? 'conn_locked' : 'conn_connected');
         let badge = document.getElementById('connStatus');
         if(badge) { badge.innerText = statusText; badge.style.background = lockCol; }
 
+        let flash = data.flash;
+        if (data.model === 'CC2510' && !data.locked) {
+            flash = `<select id="cc2510Size" required aria-label="CC2510 Flash">
+                <option value="" data-i18n="select_cc2510">${t('select_cc2510')}</option>
+                <option value="8">CC2510F8 (8 KB)</option>
+                <option value="16">CC2510F16 (16 KB)</option>
+                <option value="32">CC2510F32 (32 KB)</option></select>`;
+        }
         let html = `<table>
             <tr><th>Status</th><td style="color:${lockCol}"><b>${statusText}</b></td></tr>
             <tr><th>Model</th><td><b>${data.model}</b></td></tr>
             <tr><th>Rev</th><td>${data.rev}</td></tr>
-            <tr><th>Flash</th><td>${data.flash}</td></tr>
+            <tr><th>Flash</th><td>${flash}</td></tr>
             <tr><th>MAC</th><td>${data.mac}</td></tr>
             </table>`;
         document.getElementById('infoTableContainer').innerHTML = html;
@@ -535,25 +567,25 @@ function disassembleBlock(startAddr, bytes) {
              ['btnFlash','btnVerify','btnDump'].forEach(id => { let b=document.getElementById(id); if(b) b.disabled=true; });
              log("INFO: Chip is LOCKED.");
         }
-    }).catch(e=>{ 
-        document.getElementById('infoTableContainer').innerHTML = "<p style='color:#ff5252'>Keine Antwort.</p>";
-        
-        // set Header status to OFFLINE
-        let badge = document.getElementById('connStatus');
-        if(badge) { 
-            badge.innerText = "OFFLINE"; 
-            badge.style.background = "#555"; // grey/dark
-        }
-        
-        toggleAllButtons(false); 
-    });
+    }).catch(showChipError);
+  }
+
+  function targetParams() {
+    const size = document.getElementById('cc2510Size');
+    if (size && !size.reportValidity()) return null;
+    return new URLSearchParams(size ? {cc2510_kb: size.value} : {});
   }
 
   function dumpFirmware() {
+    const params = targetParams();
+    if (!params) return;
     log("Starting Dump..."); toggleAllButtons(true);
     document.getElementById('dumpProgCont').style.display = 'block'; 
     document.getElementById('dumpProgBar').style.width = '0%';
-    fetch('/api/start_dump').then(r=>r.text()).then(t => { log(t); lastLogMsg = ""; pollStatus('DUMP'); }).catch(e=>{ log("Err: "+e); resetUI(); });
+    fetch('/api/start_dump?' + params).then(async r => {
+        if (!r.ok) throw new Error(await r.text());
+        lastLogMsg = ""; pollStatus('DUMP');
+    }).catch(e=>{ log("Err: "+e); resetUI(); });
   }
 
   function lockChip() {
@@ -564,16 +596,16 @@ function disassembleBlock(startAddr, bytes) {
   }
 
   function eraseChip() {
-    if(confirm(t('msg_erase_warn'))) {
-      toggleAllButtons(true); log("CMD: erase_chip");
-      fetch('/api/erase_chip').then(r => r.text()).then(msg => { log(msg); setTimeout(() => { fetch('/api/init').then(r => getChipInfo()); }, 1500); }).catch(e => { log("Err: " + e); resetUI(); });
-    }
+    if (confirm(t('msg_erase_warn'))) cmd('erase_chip');
   }
 
-  function triggerUpload(action) { currentAction = action; document.getElementById('hiddenFileInput').click(); }
+  function triggerUpload(action) { if (!targetParams()) return; currentAction = action; document.getElementById('hiddenFileInput').click(); }
   function onFileSelected(input) { if (input.files && input.files[0]) startUploadProcess(input.files[0]); input.value = ''; }
 
   function startUploadProcess(file) {
+    const params = targetParams();
+    if (!params) return;
+    params.set('action', currentAction === 'FLASH' ? 'flash' : 'verify');
     let fd = new FormData(); fd.append("file", file);
     toggleAllButtons(true);
     let fpc = document.getElementById('flashProgCont'); fpc.style.display = 'block';
@@ -582,15 +614,15 @@ function disassembleBlock(startAddr, bytes) {
     document.getElementById('flashStatusText').innerText = t('stat_upload');
     
     log(`Upload: ${file.name}`);
-    let xhr = new XMLHttpRequest(); xhr.open("POST", "/upload", true);
+    let xhr = new XMLHttpRequest(); xhr.open("POST", "/upload?" + params, true);
     xhr.upload.onprogress = function(e) { if (e.lengthComputable) fpb.style.width = ((e.loaded / e.total) * 100) + '%'; };
     xhr.onload = function() {
       if (xhr.status === 200) {
         fpb.style.width = '0%'; fpb.style.backgroundColor = '#29b6f6';
-        let api = (currentAction === 'FLASH') ? '/api/start_flash' : '/api/start_verify';
-        fetch(api).then(r => r.text()).then(t => { log(t); lastLogMsg = ""; pollStatus('FLASH'); });
-      } else { log("Upload Failed"); resetUI(); }
+        lastLogMsg = ""; pollStatus('FLASH');
+      } else { log("Upload failed: " + xhr.responseText); resetUI(); }
     };
+    xhr.onerror = xhr.onabort = () => { log("Upload interrupted"); resetUI(); };
     xhr.send(fd);
   }
 
@@ -611,7 +643,7 @@ function disassembleBlock(startAddr, bytes) {
             } 
             else if(!d.msg.startsWith("BUSY")) {
                 clearInterval(iv);
-                if(d.msg.includes("Erfolg") && mode !== 'DUMP') { if(fpb) { fpb.style.width = '100%'; fpb.style.backgroundColor = '#00c853'; } }
+                if(d.msg.startsWith("Success:") && mode !== 'DUMP') { if(fpb) { fpb.style.width = '100%'; fpb.style.backgroundColor = '#00c853'; } }
                 else if (d.msg.includes("Error") || d.msg.includes("Mismatch")) { if(fpb) fpb.style.backgroundColor = '#ff1744'; }
                 setTimeout(resetUI, 2000);
             }

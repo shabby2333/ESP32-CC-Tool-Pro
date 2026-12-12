@@ -3,6 +3,8 @@
 
 typedef void (*callbackPtr)(uint8_t percent);
 
+constexpr uint8_t CC2510_CHIP_ID = 0x81;
+
 class CC_interface
 {
   public:
@@ -19,10 +21,10 @@ class CC_interface
     void set_callback(callbackPtr callBack = nullptr);
     
     // Set the Lock Byte (Read Protection)
-    uint8_t set_lock_byte(uint8_t lock_byte);
+    uint8_t set_lock_byte(uint8_t lock_byte, uint8_t chip_id);
     
-    // Perform a full Chip Erase (Unlocks the chip)
-    uint8_t erase_chip();
+    // Returns nullptr on success, leaving the target halted in debug mode.
+    const char *erase_chip(uint8_t chip_id);
     
     // --- Memory Access ---
     void read_code_memory(uint32_t address, uint16_t len, uint8_t buffer[]);
@@ -31,10 +33,10 @@ class CC_interface
     
     // --- Core Functions ---
     void set_pc(uint16_t address);
-    uint8_t clock_init(); // Initialize Debug Clock
+    uint8_t clock_init(uint8_t chip_id); // Select the target crystal oscillator
     
     // Write firmware to Flash (Code Memory)
-    uint8_t write_code_memory(uint16_t address, uint8_t buffer[], int len);
+    uint8_t write_code_memory(uint32_t address, const uint8_t buffer[], size_t len, uint8_t chip_id);
     
     // Verify firmware against buffer
     uint8_t verify_code_memory(uint16_t address, uint8_t buffer[], int len);
@@ -48,7 +50,8 @@ class CC_interface
     
     // --- Info & Detection ---
     uint8_t read_chip_info_byte(uint16_t offset);
-    uint32_t detect_flash_size();
+    uint16_t read_chip_id();
+    uint32_t detect_flash_size(uint8_t chip_id, uint32_t cc2510_size = 0);
     
     // --- DEBUGGER FUNCTIONS ---
     void debug_halt();             // Halt the CPU
@@ -71,10 +74,11 @@ class CC_interface
     
     void cc_send_byte(uint8_t in_byte);
     uint8_t cc_receive_byte();
-    void enable_cc_debug();
+    uint16_t enable_cc_debug(); // Returns part ID and revision with lock status refreshed
     void reset_cc();
 
   private:
+    void enter_debug_mode();
     boolean dd_direction = 0; // 0=OUT 1=IN
     uint8_t _CC_PIN = -1;
     uint8_t _DD_PIN = -1;
@@ -86,7 +90,7 @@ class CC_interface
       0x75, 0xAD, 0x00, // MOV  FADDRH, #00  ; Set Flash Address High
       0x75, 0xAC, 0x00, // MOV  FADDRL, #00  ; Set Flash Address Low
       0x90, 0xF0, 0x00, // MOV  DPTR, #F000  ; Set Source Pointer (RAM)
-      0x75, 0xAE, 0x02, // MOV  FWT,    #02  ; Enable Flash Write
+      0x75, 0xAE, 0x02, // MOV  FCTL,   #02  ; Enable Flash Write
       0x7D, 0x08,       // MOV  R5,     #08  ; Loop Count (placeholder)
       0xE0,             // MOVX A, @DPTR     ; Load byte from RAM
       0xF5, 0xAF,       // MOV  FWDATA, A    ; Write to Flash Data Register
@@ -94,8 +98,8 @@ class CC_interface
       0xE0,             // MOVX A, @DPTR     ; Load next byte (Flash writes are 16-bit aligned)
       0xF5, 0xAF,       // MOV  FWDATA, A    ; Write second byte to trigger write
       0xA3,             // INC  DPTR         ; Increment RAM Pointer
-      0xE5, 0xAE,       // MOV  A, FWT       ; Check Flash Write Timing register
-      0x20, 0xE6, 0xFB, // JB   FWT.6, $     ; Wait until write complete (Bit 6)
+      0xE5, 0xAE,       // MOV  A, FCTL      ; Read flash controller status
+      0x20, 0xE6, 0xFB, // JB   ACC.6, -5    ; Wait for FCTL.SWBSY to clear
       0xDD, 0xF1,       // DJNZ R5, Loop     ; Decrease count and loop
       0xA5              // DB   0xA5         ; Breakpoint / Done
     };

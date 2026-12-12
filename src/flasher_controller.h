@@ -8,12 +8,9 @@ void initFlasherController();
 String getStatusJSON();
 bool isSystemBusy();
 
-// Start background tasks
-// Returns: true = Task started, false = System busy
-bool startDumpTask();
-bool startFlashTask();
-bool startVerifyTask();
+enum class FlasherOperation { Dump, Flash, Verify };
+bool startFlasherTask(FlasherOperation operation, uint32_t cc2510Size);
 
 // Direct Actions (Blocking or fast)
-void actionLockChip(void (*onSuccess)());
-bool actionEraseChip();
+bool actionLockChip();
+const char *actionEraseChip();

@@ -2,24 +2,18 @@
 #include "cc_interface.h"
 #include <LittleFS.h>
 #include <freertos/semphr.h>
+#include <atomic>
 
 // --- CONFIGURATION ---
 const uint32_t CHUNK_SIZE = 1024;
 
 // --- GLOBALS (Internal) ---
 static SemaphoreHandle_t statusMutex;
-static volatile bool isFlashing = false;
+static std::atomic<bool> isFlashing{false};
 static volatile int globalPercent = 0;
 static String globalStatusMsg = "System ready.";
 
 // --- HELPER CLASSES & FUNCTIONS ---
-
-class FileGuard {
-    File &_f;
-public:
-    FileGuard(File &f) : _f(f) {}
-    ~FileGuard() { if(_f) _f.close(); }
-};
 
 String addrStr(uint32_t addr) {
     String s = String(addr, HEX); s.toUpperCase();
@@ -57,205 +51,144 @@ void reportMismatch(uint32_t baseAddr, uint8_t* expected, uint8_t* actual, int l
     updateStatus("Error: Verify Fail @ " + addrStr(baseAddr));
 }
 
-// --- TASKS IMPLEMENTATION ---
+// --- FLASH JOBS ---
 
-void task_Dump(void * parameter) {
-    isFlashing = true; 
-    
-    updateStatus("BUSY: Init Debug-Mode...", 0);
-    cc.enable_cc_debug();
-    if(cc.clock_init() != 0) {
-        updateStatus("Error: Chip not responding");
-        isFlashing = false; vTaskDelete(NULL); return;
-    }
+struct FlasherJob {
+    FlasherOperation operation;
+    uint32_t cc2510Size;
+};
 
-    updateStatus("BUSY: Detecting Chip...", 0);
-    uint32_t size = cc.detect_flash_size();
-    
-    if(LittleFS.exists("/dump.bin")) LittleFS.remove("/dump.bin");
-    File dumpFile = LittleFS.open("/dump.bin", "w");
-    FileGuard fileGuard(dumpFile);
+static FlasherJob activeJob;
 
-    if(!dumpFile) {
-        updateStatus("Error: FS Write Fail");
-        isFlashing = false; vTaskDelete(NULL); return;
-    }
-
-    // Phase 1: Reading
-    updateStatus("BUSY: [1/2] Reading Flash...", 0);
-    vTaskDelay(500); 
-
-    uint8_t buffer[CHUNK_SIZE];
-    uint32_t addr = 0;
-    while(addr < size) {
-        uint32_t remaining = size - addr;
-        uint16_t len = (remaining < CHUNK_SIZE) ? remaining : CHUNK_SIZE;
-        cc.read_code_memory(addr, len, buffer);
-        dumpFile.write(buffer, len);
-        addr += len;
-        if(addr % 2048 == 0) updateStatus("BUSY: [1/2] Reading @ " + addrStr(addr), (addr * 50) / size);
-        vTaskDelay(1); 
-    }
-    dumpFile.close(); 
-
-    // Phase 2: Verify
-    updateStatus("BUSY: [2/2] Verifying...", 50);
-    vTaskDelay(500); 
-
-    dumpFile = LittleFS.open("/dump.bin", "r");
-    FileGuard readGuard(dumpFile);
-
-    addr = 0;
-    uint8_t fileBuf[CHUNK_SIZE];
-    bool mismatch = false;
-
-    while(addr < size && dumpFile.available()) {
-        uint32_t remaining = size - addr;
-        uint16_t len = (remaining < CHUNK_SIZE) ? remaining : CHUNK_SIZE;
-        
-        // Read Chip (Actual)
-        cc.read_code_memory(addr, len, buffer);
-        // Read File (Expected)
-        dumpFile.read(fileBuf, len);
-        
-        if(memcmp(buffer, fileBuf, len) != 0) {
-            mismatch = true;
-            reportMismatch(addr, fileBuf, buffer, len);
-            break;
+static bool compareImage(File &image, uint8_t chipId, int startPercent) {
+    uint8_t expected[CHUNK_SIZE];
+    uint8_t actual[CHUNK_SIZE];
+    const size_t size = image.size();
+    for (size_t addr = 0; addr < size;) {
+        const size_t len = min(sizeof(expected), size - addr);
+        if (image.read(expected, len) != len) {
+            updateStatus("Error: Cannot read image @ " + addrStr(addr));
+            return false;
+        }
+        cc.read_code_memory(addr, len, actual);
+        if (memcmp(expected, actual, len) != 0) {
+            reportMismatch(addr, expected, actual, len);
+            return false;
         }
         addr += len;
-        if(addr % 2048 == 0) updateStatus("BUSY: [2/2] Verifying @ " + addrStr(addr), 50 + ((addr * 50) / size));
+        updateStatus("BUSY: Verifying @ " + addrStr(addr), startPercent + addr * (100 - startPercent) / size);
         vTaskDelay(1);
     }
+    if ((cc.read_chip_id() >> 8) != chipId) {
+        updateStatus("Error: Target disconnected during verification");
+        return false;
+    }
+    return true;
+}
 
-    if(!mismatch) updateStatus("DUMP_READY", 100);
+static void dumpTarget(uint8_t chipId, size_t size) {
+    File dump = LittleFS.open("/dump.part", "w");
+    if (!dump) { updateStatus("Error: Cannot create dump"); return; }
+
+    uint8_t buffer[CHUNK_SIZE];
+    for (size_t addr = 0; addr < size;) {
+        const size_t len = min(sizeof(buffer), size - addr);
+        cc.read_code_memory(addr, len, buffer);
+        if (dump.write(buffer, len) != len) {
+            updateStatus("Error: Cannot save dump @ " + addrStr(addr));
+            return;
+        }
+        addr += len;
+        updateStatus("BUSY: Reading @ " + addrStr(addr), addr * 50 / size);
+        vTaskDelay(1);
+    }
+    dump.close();
+    dump = LittleFS.open("/dump.part", "r");
+    if (!dump || dump.size() != size) { updateStatus("Error: Incomplete dump"); return; }
+    if (!compareImage(dump, chipId, 50)) return;
+    dump.close();
+    if (!LittleFS.rename("/dump.part", "/dump.bin")) { updateStatus("Error: Cannot publish dump"); return; }
+    updateStatus("DUMP_READY", 100);
+}
+
+static bool programImage(File &image, uint8_t chipId) {
+    updateStatus("BUSY: Erasing chip...", 0);
+    if (const char *error = cc.erase_chip(chipId)) {
+        updateStatus(String("Error: ") + error);
+        return false;
+    }
+    if (cc.clock_init(chipId) != 0) {
+        updateStatus("Error: Target not ready after erase");
+        return false;
+    }
+
+    uint8_t buffer[CHUNK_SIZE];
+    const size_t size = image.size();
+    for (size_t addr = 0; addr < size;) {
+        const size_t len = min(sizeof(buffer), size - addr);
+        if (image.read(buffer, len) != len) {
+            updateStatus("Error: Cannot read firmware @ " + addrStr(addr));
+            return false;
+        }
+        if (cc.write_code_memory(addr, buffer, len, chipId) != 0) {
+            updateStatus("Error: Write failed @ " + addrStr(addr));
+            return false;
+        }
+        addr += len;
+        updateStatus("BUSY: Writing @ " + addrStr(addr), addr * 50 / size);
+        vTaskDelay(1);
+    }
+    if (!image.seek(0)) { updateStatus("Error: Cannot rewind firmware"); return false; }
+    return true;
+}
+
+static void runFlasherJob(const FlasherJob &job) {
+    const uint8_t chipId = cc.enable_cc_debug() >> 8;
+    const uint8_t status = cc.get_status_byte();
+    if (chipId == 0 || chipId == 0xff || status == 0xff) {
+        updateStatus("Error: No target detected");
+        return;
+    }
+    if (status & 0x04) { updateStatus("Error: Chip is locked"); return; }
+    if (job.cc2510Size && chipId != CC2510_CHIP_ID) {
+        updateStatus("Error: Connected target is not a CC2510");
+        return;
+    }
+    if (cc.clock_init(chipId) != 0) { updateStatus("Error: Target clock not ready"); return; }
+
+    uint32_t capacity = 0;
+    if (chipId == CC2510_CHIP_ID || job.operation == FlasherOperation::Dump) {
+        capacity = cc.detect_flash_size(chipId, job.cc2510Size);
+        if (!capacity) { updateStatus("Error: Select CC2510F8, F16 or F32"); return; }
+    }
+    if (job.operation == FlasherOperation::Dump) {
+        dumpTarget(chipId, capacity);
+        return;
+    }
+
+    File image = LittleFS.open("/firmware.bin", "r");
+    if (!image || image.size() == 0) { updateStatus("Error: Firmware missing or empty"); return; }
+    if (capacity && image.size() > capacity) { updateStatus("Error: Image exceeds selected flash size"); return; }
+
+    const bool flash = job.operation == FlasherOperation::Flash;
+    if (flash && !programImage(image, chipId)) return;
+    if (!compareImage(image, chipId, flash ? 50 : 0)) return;
+
+    if (flash) {
+        image.close();
+        LittleFS.remove("/firmware.bin");
+        cc.reset_cc();
+        updateStatus("Success: Flash & Verify OK!", 100);
+    } else {
+        updateStatus("Success: Chip identical!", 100);
+    }
+}
+
+static void flasherTask(void *) {
+    // Unwind file handles and buffers before FreeRTOS deletes this task.
+    runFlasherJob(activeJob);
     isFlashing = false;
-    vTaskDelete(NULL);
-}
-
-void task_Flash(void * parameter) {
-    isFlashing = true; 
-    
-    updateStatus("BUSY: Init Debug-Mode...", 0);
-    cc.enable_cc_debug();
-    cc.clock_init(); 
-
-    updateStatus("BUSY: Preparing...", 0);
-    if(!LittleFS.exists("/firmware.bin")){ 
-        updateStatus("Error: File missing!"); isFlashing = false; vTaskDelete(NULL); return; 
-    }
-    
-    File fw = LittleFS.open("/firmware.bin", "r");
-    FileGuard fwGuard(fw);
-
-    size_t fileSize = fw.size();
-    updateStatus("BUSY: Erasing Chip...");
-    if(cc.erase_chip() != 0) { 
-        fw.close(); 
-        LittleFS.remove("/firmware.bin"); 
-        updateStatus("Error: Erase Fail!"); isFlashing = false; vTaskDelete(NULL); return; 
-    }
-
-    // Phase 1: Writing
-    updateStatus("BUSY: [1/2] Writing...", 0);
-    vTaskDelay(500);
-    uint8_t buffer[CHUNK_SIZE]; 
-    uint16_t addr = 0; 
-    bool error = false;
-    
-    while(fw.available()){
-        int len = fw.read(buffer, CHUNK_SIZE);
-        if(len > 0){
-            if(cc.write_code_memory(addr, buffer, len) != 0) { 
-                error = true; updateStatus("Error: Write Fail @ " + addrStr(addr)); break; 
-            }
-            addr += len;
-            if(addr % 2048 == 0) updateStatus("BUSY: [1/2] Writing @ " + addrStr(addr), (addr * 50) / fileSize);
-            vTaskDelay(1); 
-        }
-    }
-    
-    if(error) { LittleFS.remove("/firmware.bin"); isFlashing = false; vTaskDelete(NULL); return; }
-
-    // Phase 2: Verify
-    updateStatus("BUSY: [2/2] Verifying...", 50);
-    vTaskDelay(500);
-    fw.seek(0);
-    addr = 0; 
-    uint8_t chipBuf[CHUNK_SIZE];
-    
-    while(fw.available()){
-        int len = fw.read(buffer, CHUNK_SIZE);
-        if(len > 0){
-            // Read Chip
-            cc.read_code_memory(addr, len, chipBuf);
-            
-            if(memcmp(buffer, chipBuf, len) != 0) { 
-                error = true; 
-                reportMismatch(addr, buffer, chipBuf, len);
-                break; 
-            }
-            
-            addr += len;
-            if(addr % 2048 == 0) updateStatus("BUSY: [2/2] Checking @ " + addrStr(addr), 50 + ((addr * 50) / fileSize));
-            vTaskDelay(1);
-        }
-    }
-
-    fw.close(); 
-    LittleFS.remove("/firmware.bin");
-    if(!error) { 
-        cc.reset_cc(); 
-        updateStatus("Success: Flash & Verify OK!", 100); 
-    }
-    isFlashing = false; 
-    vTaskDelete(NULL);
-}
-
-void task_Verify(void * parameter) {
-    isFlashing = true; 
-    
-    updateStatus("BUSY: Init Debug-Mode...", 0);
-    cc.enable_cc_debug();
-    if(cc.clock_init() != 0) {
-        updateStatus("Error: Chip not responding");
-        isFlashing = false; vTaskDelete(NULL); return;
-    }
-
-    updateStatus("BUSY: Start Verify...", 0);
-    if(!LittleFS.exists("/firmware.bin")){ 
-        updateStatus("Error: File missing!"); isFlashing = false; vTaskDelete(NULL); return; 
-    }
-    
-    File fw = LittleFS.open("/firmware.bin", "r");
-    FileGuard fwGuard(fw);
-
-    size_t fileSize = fw.size();
-    uint8_t fileBuf[CHUNK_SIZE]; 
-    uint8_t chipBuf[CHUNK_SIZE]; 
-    uint16_t addr = 0; 
-    bool mismatch = false;
-
-    while(fw.available()){
-        int len = fw.read(fileBuf, CHUNK_SIZE);
-        if(len > 0){
-            // Read Chip
-            cc.read_code_memory(addr, len, chipBuf);
-            
-            if(memcmp(fileBuf, chipBuf, len) != 0) { 
-                mismatch = true; 
-                reportMismatch(addr, fileBuf, chipBuf, len);
-                break; 
-            }
-            addr += len;
-            if(addr % 2048 == 0) updateStatus("BUSY: Checking @ " + addrStr(addr), (addr * 100) / fileSize);
-            vTaskDelay(1);
-        }
-    }
-    
-    if(!mismatch) updateStatus("Success: Chip identical!", 100);
-    isFlashing = false; 
-    vTaskDelete(NULL);
+    vTaskDelete(nullptr);
 }
 
 // --- PUBLIC INTERFACE ---
@@ -281,55 +214,40 @@ bool isSystemBusy() {
     return isFlashing;
 }
 
-bool startDumpTask() {
-    if(isFlashing) return false;
-    xTaskCreate(task_Dump, "Dump", 8192, NULL, 1, NULL);
-    return true;
-}
-
-bool startFlashTask() {
-    if(isFlashing) return false;
-    xTaskCreate(task_Flash, "Flash", 8192, NULL, 1, NULL);
-    return true;
-}
-
-bool startVerifyTask() {
-    if(isFlashing) return false;
-    xTaskCreate(task_Verify, "Verify", 8192, NULL, 1, NULL);
-    return true;
-}
-
-void actionLockChip(void (*onSuccess)()) {
-    if(isFlashing) return;
-    isFlashing = true; 
-    updateStatus("BUSY: Setting Lock-Bits...", 0);
-    
-    cc.enable_cc_debug();
-    cc.clock_init();
-    cc.set_lock_byte(0x00);
-    cc.reset_cc();
-    
-    if(onSuccess) onSuccess(); 
-    
+bool startFlasherTask(FlasherOperation operation, uint32_t cc2510Size) {
+    if (isFlashing.exchange(true)) return false;
+    activeJob = {operation, cc2510Size};
+    updateStatus("BUSY: Connecting to target...", 0);
+    if (xTaskCreate(flasherTask, "CC-Flasher", 8192, nullptr, 1, nullptr) == pdPASS) return true;
+    updateStatus("Error: Cannot start flash task", 0);
     isFlashing = false;
-    updateStatus("Success: Chip Locked (Read Protected)!", 100);
+    return false;
 }
 
-bool actionEraseChip() {
-    if(isFlashing) return false;
-    isFlashing = true; 
-    updateStatus("BUSY: Starting Chip Erase...", 0);
-
-    cc.enable_cc_debug();
-    cc.clock_init(); 
-    uint8_t result = cc.erase_chip();
-
-    if(result == 0) {
+bool actionLockChip() {
+    if (isFlashing.exchange(true)) return false;
+    updateStatus("BUSY: Setting lock bits...", 0);
+    const uint8_t chipId = cc.enable_cc_debug() >> 8;
+    bool ok = chipId != 0 && chipId != 0xff && cc.clock_init(chipId) == 0;
+    if (ok) {
+        cc.set_lock_byte(0x00, chipId);
+        cc.enable_cc_debug();
+        uint8_t status = cc.get_status_byte();
+        ok = status != 0xff && (status & 0x04);
         cc.reset_cc();
-        updateStatus("Success: Chip erased & unlocked!", 100);
-    } else {
-        updateStatus("Error: Erase failed (Timeout)!", 0);
     }
+    updateStatus(ok ? "Success: Chip locked!" : "Error: Could not confirm chip lock", ok ? 100 : 0);
     isFlashing = false;
-    return (result == 0);
+    return ok;
+}
+
+const char *actionEraseChip() {
+    if (isFlashing.exchange(true)) return "BUSY";
+    updateStatus("BUSY: Starting chip erase...", 0);
+    const uint8_t chipId = cc.enable_cc_debug() >> 8;
+    const char *error = (!chipId || chipId == 0xff) ? "No target detected" : cc.erase_chip(chipId);
+    if (error) updateStatus(String("Error: ") + error, 0);
+    else updateStatus("Success: Chip erased & unlocked!", 100);
+    isFlashing = false;
+    return error;
 }

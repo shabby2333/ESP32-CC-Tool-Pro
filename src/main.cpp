@@ -10,11 +10,6 @@
 #include "web_js.h"
 #include "web_lang.h"
 
-// --- HARDWARE CONFIG ---
-#define PIN_CC_CLK  4  // for m5stack atom s3 change this to pin 7 as pin 4 isn't usable
-#define PIN_CC_DATA 5
-#define PIN_CC_RST  6
-
 // --- WIFI DEFAULT (Hotspot) ---
 const char* ap_ssid       = "ESP32-CC-Flasher";
 const char* ap_password   = "12345678";
@@ -24,6 +19,106 @@ AsyncWebServer server(80);
 // --- GLOBAL VARIABLES ---
 Preferences preferences; 
 bool isApMode = false;
+
+// Upload callbacks run on the AsyncTCP task. Only a complete file is handed
+// to the flash worker, including when two browsers upload at the same time.
+static AsyncWebServerRequest *activeUpload = nullptr;
+static const char *uploadPath = "/firmware.part";
+
+static bool readRequestedCapacity(AsyncWebServerRequest *r, uint32_t &cc2510Size) {
+    cc2510Size = 0;
+    if (r->hasParam("cc2510_kb")) {
+        const String &kb = r->getParam("cc2510_kb")->value();
+        if (kb != "8" && kb != "16" && kb != "32") return false;
+        cc2510Size = kb.toInt() * 1024;
+    }
+    return true;
+}
+
+static void startWebJob(AsyncWebServerRequest *r, FlasherOperation operation) {
+    uint32_t capacity;
+    if (!readRequestedCapacity(r, capacity)) {
+        r->send(400, "text/plain", "Select CC2510F8, F16 or F32");
+    } else if (!startFlasherTask(operation, capacity)) {
+        r->send(409, "text/plain", "BUSY");
+    } else {
+        switch (operation) {
+            case FlasherOperation::Dump: r->send(200, "text/plain", "Dump Start"); break;
+            case FlasherOperation::Flash: r->send(200, "text/plain", "Flash Start"); break;
+            case FlasherOperation::Verify: r->send(200, "text/plain", "Verify Start"); break;
+        }
+    }
+}
+
+static void receiveUpload(AsyncWebServerRequest *r, String, size_t index, uint8_t *data, size_t len, bool final) {
+    if (r->hasAttribute("uploadError")) return;
+    if (index == 0) {
+        if (activeUpload || isSystemBusy()) {
+            r->setAttribute("uploadError", 409L);
+            return;
+        }
+        uint32_t capacity;
+        if (!readRequestedCapacity(r, capacity)) { r->setAttribute("uploadError", 400L); return; }
+        if (r->hasParam("action")) {
+            const String &action = r->getParam("action")->value();
+            if (action != "flash" && action != "verify") { r->setAttribute("uploadError", 400L); return; }
+        }
+        if (capacity) r->setAttribute("uploadLimit", long(capacity));
+        activeUpload = r;
+        r->onDisconnect([r]() {
+            if (activeUpload == r) {
+                r->_tempFile.close();
+                LittleFS.remove(uploadPath);
+                activeUpload = nullptr;
+            }
+        });
+        r->_tempFile = LittleFS.open(uploadPath, "w");
+    }
+    const size_t limit = r->getAttribute("uploadLimit", 0L);
+    if (limit && (index > limit || len > limit - index)) {
+        r->setAttribute("uploadError", 413L);
+        return;
+    }
+    if (activeUpload != r || !r->_tempFile || r->_tempFile.position() != index || r->_tempFile.write(data, len) != len) {
+        r->setAttribute("uploadError", 500L);
+        return;
+    }
+    if (final) {
+        r->_tempFile.close();
+        r->setAttribute("uploadedBytes", long(index + len));
+    }
+}
+
+static void finishUpload(AsyncWebServerRequest *r) {
+    long error = r->getAttribute("uploadError", 0L);
+    if (activeUpload == r) {
+        r->_tempFile.close();
+        if (!error) {
+            long bytes = r->getAttribute("uploadedBytes", 0L);
+            File staged = LittleFS.open(uploadPath, "r");
+            if (!bytes || !staged || staged.size() != size_t(bytes)) error = 400;
+            staged.close();
+            if (!error && !LittleFS.rename(uploadPath, "/firmware.bin")) error = 500;
+        }
+        if (error) LittleFS.remove(uploadPath);
+        activeUpload = nullptr;
+    } else if (!error) {
+        error = 400;
+    }
+    if (error) {
+        const char *msg = "Invalid or incomplete firmware upload";
+        if (error == 409) msg = "BUSY";
+        if (error == 413) msg = "Image exceeds selected CC2510 flash size";
+        r->send(error, "text/plain", msg);
+        return;
+    }
+    if (r->hasParam("action")) {
+        const String &action = r->getParam("action")->value();
+        startWebJob(r, action == "flash" ? FlasherOperation::Flash : FlasherOperation::Verify);
+    } else {
+        r->send(200, "text/plain", "Uploaded");
+    }
+}
 
 void setup() {
     Serial.begin(115200);
@@ -72,6 +167,17 @@ void setup() {
 
     // --- WEB ROUTES ---
 
+    server.addMiddleware([](AsyncWebServerRequest *r, ArMiddlewareNext next) {
+        const String &path = r->url();
+        if ((isSystemBusy() || activeUpload) &&
+            (path == "/api/init" || path == "/api/info" || path.startsWith("/api/debug/") ||
+             path.startsWith("/api/start_") || path == "/api/lock_chip" || path == "/api/erase_chip" || path == "/api/save_wifi")) {
+            r->send(409, "text/plain", "BUSY");
+            return;
+        }
+        next();
+    });
+
     server.on("/", HTTP_GET, [](AsyncWebServerRequest *request){ request->send(200, "text/html", index_html); });
 
     server.on("/script.js", HTTP_GET, [](AsyncWebServerRequest *request){
@@ -113,12 +219,21 @@ void setup() {
     });
 
     server.on("/api/init", HTTP_GET, [](AsyncWebServerRequest *request){
-        cc.enable_cc_debug(); cc.clock_init();
-        request->send(200, "text/plain", "Init OK");
+        uint8_t chipId = cc.enable_cc_debug() >> 8;
+        uint8_t status = cc.get_status_byte();
+        if (!chipId || chipId == 0xff || status == 0xff) request->send(503, "text/plain", "No target detected");
+        else if (status & 0x04) request->send(200, "text/plain", "Chip locked");
+        else if (cc.clock_init(chipId) != 0) request->send(503, "text/plain", "Target clock not ready");
+        else request->send(200, "text/plain", "Init OK");
     });
 
     server.on("/api/pins", HTTP_GET, [](AsyncWebServerRequest *r){
         String json = "{";
+#ifdef ARDUINO_M5Stack_ATOM
+        json += "\"board\":\"ATOM Lite\",";
+#else
+        json += "\"board\":\"ESP32-S3\",";
+#endif
         json += "\"clk\":" + String(PIN_CC_CLK) + ",";
         json += "\"data\":" + String(PIN_CC_DATA) + ",";
         json += "\"rst\":" + String(PIN_CC_RST);
@@ -128,27 +243,33 @@ void setup() {
 
     // Info Block
     server.on("/api/info", HTTP_GET, [](AsyncWebServerRequest *request){
-        uint16_t raw_id = cc.send_cc_cmd(0x68);
+        uint16_t raw_id = cc.read_chip_id();
         uint8_t chip_id = (raw_id >> 8) & 0xFF; 
         uint8_t chip_rev = raw_id & 0xFF;
+        uint8_t status = cc.get_status_byte();
+        if (!chip_id || chip_id == 0xff || status == 0xff) {
+            request->send(503, "text/plain", "No target detected");
+            return;
+        }
         
         String modelName = "Unknown (0x" + String(chip_id, HEX) + ")";
         String flashSize = "Unknown"; 
         bool hasMac = true; 
-        bool isLocked = false;
+        bool isLocked = status & 0x04;
         
         String rawDump = ""; 
-        uint8_t infoBuf[8]; 
+        uint8_t infoBuf[8] = {};
         bool allZeros = true;
         
-        cc.WR_CONFIG(0x01); 
-        cc.read_xdata_memory(0x0000, 8, infoBuf); 
-        cc.WR_CONFIG(0x00); 
-        
-        for(int i=0; i<8; i++){ 
-            if(infoBuf[i] != 0x00) allZeros = false; 
-            if(infoBuf[i]<0x10) rawDump+="0"; 
-            rawDump+=String(infoBuf[i], HEX)+" "; 
+        if (!isLocked) {
+            cc.WR_CONFIG(0x01);
+            cc.read_xdata_memory(0x0000, sizeof(infoBuf), infoBuf);
+            cc.WR_CONFIG(0x00);
+            for (uint8_t byte : infoBuf) {
+                if (byte != 0) allZeros = false;
+                if (byte < 0x10) rawDump += "0";
+                rawDump += String(byte, HEX) + " ";
+            }
         }
         rawDump.toUpperCase();
 
@@ -160,11 +281,16 @@ void setup() {
 
         if(chip_id == 0x01 || chip_id == 0x11) {
             modelName = (chip_id == 0x11) ? "CC1111 (USB)" : "CC1110"; hasMac = false;
-            if(!isLocked) flashSize = String(cc.detect_flash_size() / 1024) + " KB (Detected)";
+            if(!isLocked) flashSize = String(cc.detect_flash_size(chip_id) / 1024) + " KB (Detected)";
+        } else if (chip_id == CC2510_CHIP_ID) {
+            modelName = "CC2510";
+            hasMac = false;
+            flashSize = "8 / 16 / 32 KB";
         } else if(chip_id == 0xA5) { modelName = "CC2530"; hasMac = true; } 
           else if(chip_id == 0xB5) { modelName = "CC2531"; hasMac = true; }
 
-        String macStr = "N/A (CC111x)";
+        if (isLocked) flashSize = "Locked (Protected)";
+        String macStr = "N/A";
         if(hasMac && !isLocked) {
             uint8_t mac[8]; cc.read_xdata_memory(0x7FF8, 8, mac);
             macStr = ""; for(int i=0; i<8; i++) { if(mac[i]<0x10) macStr+="0"; macStr+=String(mac[i], HEX); if(i<7) macStr+=":"; }
@@ -202,40 +328,32 @@ void setup() {
     });
 
     server.on("/api/start_dump", HTTP_GET, [](AsyncWebServerRequest *r){
-        if(startDumpTask()) r->send(200, "text/plain", "Dump Start"); 
-        else r->send(200, "text/plain", "BUSY"); 
+        startWebJob(r, FlasherOperation::Dump);
     });
     
     server.on("/api/start_flash", HTTP_GET, [](AsyncWebServerRequest *r){
-        if(startFlashTask()) r->send(200, "text/plain", "Flash Start"); 
-        else r->send(200, "text/plain", "BUSY");
+        startWebJob(r, FlasherOperation::Flash);
     });
     
     server.on("/api/start_verify", HTTP_GET, [](AsyncWebServerRequest *r){
-        if(startVerifyTask()) r->send(200, "text/plain", "Verify Start"); 
-        else r->send(200, "text/plain", "BUSY");
+        startWebJob(r, FlasherOperation::Verify);
     });
 
     server.on("/api/lock_chip", HTTP_GET, [](AsyncWebServerRequest *r){
-        if(isSystemBusy()) { r->send(200, "text/plain", "BUSY"); return; }
-        actionLockChip(NULL);
-        r->send(200, "text/plain", "LOCKED");
+        if (actionLockChip()) r->send(200, "text/plain", "LOCKED");
+        else r->send(500, "text/plain", "Lock failed");
     });
 
     server.on("/api/erase_chip", HTTP_GET, [](AsyncWebServerRequest *r){
-        if(isSystemBusy()) { r->send(200, "text/plain", "BUSY"); return; }
-        if(actionEraseChip()) r->send(200, "text/plain", "ERASED");
-        else r->send(500, "text/plain", "FAIL");
+        if (const char *error = actionEraseChip()) r->send(500, "text/plain", error);
+        else r->send(200, "text/plain", "ERASED");
     });
 
     server.on("/download/dump.bin", HTTP_GET, [](AsyncWebServerRequest *r){
         if(LittleFS.exists("/dump.bin")) r->send(LittleFS, "/dump.bin", "application/octet-stream", true); else r->send(404, "text/plain", "No Dump");
     });
     
-    server.on("/upload", HTTP_POST, [](AsyncWebServerRequest *r){ r->send(200); }, [](AsyncWebServerRequest *r, String filename, size_t index, uint8_t *data, size_t len, bool final){
-        if(!index){ if(LittleFS.exists("/firmware.bin")) LittleFS.remove("/firmware.bin"); r->_tempFile = LittleFS.open("/firmware.bin", "w"); }
-        if(r->_tempFile) r->_tempFile.write(data, len); if(final && r->_tempFile) r->_tempFile.close();
-    });
+    server.on("/upload", HTTP_POST, finishUpload, receiveUpload);
 
     // --- DEBUGGER APIs ---
 

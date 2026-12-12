@@ -1,6 +1,13 @@
 #include <Arduino.h>
 #include "cc_interface.h"
 
+// TI SWRA124, Table 6. For example, a 26 MHz CC2510 crystal needs FWT = 0x23.
+#ifndef CC2510_XOSC_MHZ
+#define CC2510_XOSC_MHZ 26
+#endif
+static_assert(CC2510_XOSC_MHZ >= 24 && CC2510_XOSC_MHZ <= 27, "CC2510 XOSC must be 24-27 MHz");
+constexpr uint8_t CC2510_FLASH_TIMING = (21 * CC2510_XOSC_MHZ + 15) / 16;
+
 CC_interface cc; // Create global instance
 
 uint16_t CC_interface::begin(uint8_t CC, uint8_t DD, uint8_t RESET)
@@ -10,16 +17,17 @@ uint16_t CC_interface::begin(uint8_t CC, uint8_t DD, uint8_t RESET)
   _RESET_PIN = RESET;
 
   pinMode(_CC_PIN, OUTPUT);
-  pinMode(_DD_PIN, OUTPUT);
+  pinMode(_DD_PIN, INPUT_PULLUP);
+  dd_direction = 1;
   pinMode(_RESET_PIN, OUTPUT);
   digitalWrite(_CC_PIN, LOW);
-  digitalWrite(_DD_PIN, HIGH);
   digitalWrite(_RESET_PIN, HIGH);
 
-  enable_cc_debug();
-  uint16_t device_id_answer = send_cc_cmd(0x68); // GET_CHIP_ID
-  opcode(0x00); // NOP
-  clock_init(); // Try to init clock, return ID even if locked
+  uint16_t device_id_answer = enable_cc_debug();
+  uint8_t chip_id = device_id_answer >> 8;
+  if (chip_id != 0 && chip_id != 0xff && !(get_status_byte() & 0x04)) {
+    clock_init(chip_id);
+  }
   return device_id_answer;
 }
 
@@ -28,9 +36,22 @@ void CC_interface::set_callback(callbackPtr callBack)
   _callback = callBack;
 }
 
-uint8_t CC_interface::set_lock_byte(uint8_t lock_byte)
+uint8_t CC_interface::set_lock_byte(uint8_t lock_byte, uint8_t chip_id)
 {
   lock_byte = lock_byte & 0x1f; // Mask to max lock byte value
+  if (chip_id == CC2510_CHIP_ID) {
+    const uint8_t config = WD_CONFIG();
+    if (config == 0xff) return 1;
+    WR_CONFIG(config | 0x01);
+    uint8_t result = 1;
+    if (WD_CONFIG() == (config | 0x01)) {
+      // The lock byte is at address zero of the information page (TI Table 44).
+      const uint8_t word[] = {lock_byte, 0xff};
+      result = write_code_memory(0, word, sizeof(word), chip_id);
+    }
+    WR_CONFIG(config);
+    return result;
+  }
   WR_CONFIG(0x01);              // Select Flash Info Page
   opcode(0x00);                 // NOP
 
@@ -107,21 +128,51 @@ uint8_t CC_interface::set_lock_byte(uint8_t lock_byte)
   return WR_CONFIG(0x00); // Select normal flash page
 }
 
-uint8_t CC_interface::erase_chip()
+const char *CC_interface::erase_chip(uint8_t chip_id)
 {
-  opcode(0x00); // NOP
+  // SWRA124 2.4: only READ_STATUS may intervene during mass erase.
+  enter_debug_mode(); // CHIP_ERASE must be the first command of this session.
   send_cc_cmdS(0x14); // CMD_CHIP_ERASE
-  
-  // Safe timeout mechanism (unsigned long)
-  unsigned long start = millis();
-  while (!(send_cc_cmdS(0x34) & 0x80)) // Wait for status bit 7 (Erase Done)
-  {
-    if (millis() - start > 1000) // Timeout increased to 1s
-    {
-      return 1; // Timeout Error
+  const unsigned long start = millis();
+  // CC2510 SWRS055G specifies 200 ms. DONE can already be high at
+  // command entry. Never reset the part on that initial sample.
+  const unsigned long minWait = chip_id == CC2510_CHIP_ID ? 250 : 0;
+  uint8_t last = 0;
+  bool sawBusy = false;
+  for (;;) {
+    const uint8_t status = get_status_byte();
+    const unsigned long elapsed = millis() - start;
+    if (status != last) {
+      Serial.printf("Erase +%lu ms: status=0x%02X\n", elapsed, status);
+      last = status;
     }
+    if (status == 0xff || status == 0) return "Lost target during erase";
+    if (!(status & 0x80)) sawBusy = true;
+    if (elapsed >= minWait && (status & 0x80)) break;
+    if (elapsed >= 1000) return "Chip erase timed out";
+    delay(2);
   }
-  return 0; // Success
+
+  const uint16_t id = enable_cc_debug();
+  const uint8_t status = get_status_byte();
+  Serial.printf("Erase +%lu ms: reset ID=0x%04X status=0x%02X\n", millis() - start, id, status);
+  if ((id >> 8) != chip_id || status == 0xff || !(status & 0x20))
+    return "Target not detected or not halted after erase";
+  if (status & 0x04) return "Chip still locked after erase and reset";
+  if (chip_id == CC2510_CHIP_ID) {
+    if (!sawBusy) return "Could not confirm chip erase started";
+    // Check a non-FF response through DEBUG_INSTR before trusting blank flash.
+    uint8_t part[2];
+    read_xdata_memory(0xdf36, sizeof(part), part); // PARTNUM, VERSION
+    if (part[0] != chip_id || part[1] != uint8_t(id)) return "Cannot verify debug access after erase";
+    uint8_t sample[16];
+    read_code_memory(0, sizeof(sample), sample);
+    for (uint8_t byte : sample) {
+      if (byte != 0xff) return "Flash not blank at start after erase";
+    }
+    if (read_chip_id() != id) return "Lost target during blank check";
+  }
+  return nullptr;
 }
 
 void CC_interface::read_code_memory(uint32_t address, uint16_t len, uint8_t buffer[])
@@ -203,7 +254,7 @@ void CC_interface::set_pc(uint16_t address)
   opcode(0x02, address >> 8, address); // LJMP
 }
 
-uint8_t CC_interface::clock_init()
+uint8_t CC_interface::clock_init(uint8_t chip_id)
 {
   opcode(0x75, 0xc6, 0x00); // CLKCON CMD
   
@@ -220,7 +271,12 @@ uint8_t CC_interface::clock_init()
 
     // Bit 6 (0x40) must be set (Oscillator stable)
     if (status & 0x40) {
-      return 0; // Success
+      if (chip_id != CC2510_CHIP_ID) return 0;
+      // CLKCON.OSC and CLKSPD report the actual source and divider.
+      if ((opcode(0xe5, 0xc6) & 0x47) == 0) {
+        opcode(0x75, 0xab, CC2510_FLASH_TIMING);
+        return 0;
+      }
     }
 
     if (millis() - start > 500) // Timeout increased to 500ms
@@ -230,49 +286,44 @@ uint8_t CC_interface::clock_init()
   }
 }
 
-uint8_t CC_interface::write_code_memory(uint16_t address, uint8_t buffer[], int len)
+uint8_t CC_interface::write_code_memory(uint32_t address, const uint8_t buffer[], size_t len, uint8_t chip_id)
 {
-  int entry_len = len;
-  if (len % 2 != 0)
-    len++;
-  int position = 0;
-  int len_per_transfer = 64;
-  address = address / 2; // Word addressing for Flash
-  
-  while (len)
+  if (address & 1) return 1;
+  uint8_t block[64];
+  size_t position = 0;
+  while (position < len)
   {
-    // Prepare Flash-Loader Code in RAM
-    flash_opcode[2] = (address >> 8) & 0xff;
-    flash_opcode[5] = address & 0xff;
-    flash_opcode[13] = (len > len_per_transfer) ? (len_per_transfer / 2) : (len / 2);
-    
-    write_xdata_memory(0xf000, len_per_transfer, &buffer[position]);
+    size_t count = min(sizeof(block), len - position);
+    size_t word_count = (count + 1) / 2;
+    uint32_t word_address = (address + position) / 2;
+    flash_opcode[2] = word_address >> 8;
+    flash_opcode[5] = word_address & 0xff;
+    flash_opcode[13] = word_count;
+
+    memcpy(block, buffer + position, count);
+    if (count & 1) block[count] = 0xff; // Erased high byte of the final word
+    write_xdata_memory(0xf000, word_count * 2, block);
     write_xdata_memory(0xf100, sizeof(flash_opcode), flash_opcode);
     
-    opcode(0x75, 0xC7, 0x51); // MEMCTR
+    // CC2510 RAM is directly executable at 0xF100. Banked targets map RAM first.
+    if (chip_id != CC2510_CHIP_ID) opcode(0x75, 0xC7, 0x51);
     set_pc(0xf100);
     send_cc_cmdS(0x4c); // Resume Execution
     
     // Safe Timeout for Execution
     unsigned long start = millis();
-    while (!(send_cc_cmdS(0x34) & 0x08)) // Wait for CPU Idle (0x08 in Status byte)
-    {
-      if (millis() - start > 500)
+    while (true) {
+      uint8_t status = get_status_byte();
+      if (status != 0xff && (status & 0x28) == 0x28) break; // Halted at the loader breakpoint
+      if (status == 0xff || millis() - start > 500)
       {
         if (_callback != nullptr) _callback(0);
         return 1; // Timeout during write
       }
     }
     
-    if (_callback != nullptr)
-    {
-      uint8_t percent = 100 - ((float)((float)len / (float)entry_len) * 100.0);
-      if (percent > 100) percent = 100;
-      _callback(percent);
-    }
-    len -= flash_opcode[13] * 2;
-    position += flash_opcode[13] * 2;
-    address += flash_opcode[13];
+    position += count;
+    if (_callback && position < len) _callback(position * 100 / len);
   }
   
   if (_callback != nullptr)
@@ -356,7 +407,8 @@ uint8_t CC_interface::send_cc_cmdS(uint8_t cmd)
 uint16_t CC_interface::send_cc_cmd(uint8_t cmd)
 {
   cc_send_byte(cmd);
-  return (cc_receive_byte() << 8) + cc_receive_byte();
+  uint8_t high = cc_receive_byte();
+  return (uint16_t(high) << 8) | cc_receive_byte();
 }
 
 // Atomic Bit-Banging (Disable Interrupts)
@@ -397,8 +449,7 @@ uint8_t CC_interface::cc_receive_byte()
   if (dd_direction == 0)
   {
     dd_direction = 1;
-    pinMode(_DD_PIN, INPUT);
-    digitalWrite(_DD_PIN, LOW);
+    pinMode(_DD_PIN, INPUT_PULLUP);
   }
   
   // CRITICAL SECTION START
@@ -421,12 +472,24 @@ uint8_t CC_interface::cc_receive_byte()
   return out_byte;
 }
 
-void CC_interface::enable_cc_debug()
+uint16_t CC_interface::enable_cc_debug()
+{
+  enter_debug_mode();
+  const uint16_t id = read_chip_id();
+  // CC2510 rev 04 can still report DEBUG_LOCKED just after reset.
+  // Refresh the latch with a NOP (SWRS055G p.69) before checking status.
+  if ((id >> 8) == CC2510_CHIP_ID) opcode(0x00);
+  return id;
+}
+
+void CC_interface::enter_debug_mode()
 {
   // This sequence is based on RedBearLab/CCLoader and is known to be
   // more compatible with CC2531 USB dongles.
   // The key is a fast TWO-PULSE sequence on DC while RESET is low.
   digitalWrite(_RESET_PIN, LOW);
+  pinMode(_CC_PIN, OUTPUT);
+  digitalWrite(_CC_PIN, LOW);
   delay(2); // Wait for reset to settle
   
   // Pulse 1
@@ -449,13 +512,13 @@ void CC_interface::reset_cc()
   if (dd_direction == 0)
   {
     dd_direction = 1;
-    pinMode(_DD_PIN, INPUT);
-    digitalWrite(_DD_PIN, HIGH);
+    pinMode(_DD_PIN, INPUT_PULLUP);
   }
   delay(5);
   digitalWrite(_RESET_PIN, LOW);
   delay(5);
   digitalWrite(_RESET_PIN, HIGH);
+  pinMode(_CC_PIN, INPUT); // Let the application use P2_2 after reset
   delay(2);
 }
 
@@ -468,19 +531,19 @@ uint8_t CC_interface::read_chip_info_byte(uint16_t offset)
   return val;
 }
 
-// Intelligent Size Detection (with Aliasing Check)
-uint32_t CC_interface::detect_flash_size() {
-    uint16_t raw_id = send_cc_cmd(0x68); // GET_CHIP_ID
-    
-    // FIX: Retry mechanism. If ID is 0x00 or 0xFF, communication might be unstable.
-    if (raw_id == 0x0000 || raw_id == 0xFFFF) {
-        // Try a quick re-init sequence (NOP) and read again
-        opcode(0x00); 
-        delay(10);
-        raw_id = send_cc_cmd(0x68);
-    }
+uint16_t CC_interface::read_chip_id() {
+    return send_cc_cmd(0x68); // GET_CHIP_ID: part number, then revision
+}
 
-    uint8_t chip_id = (raw_id >> 8) & 0xFF;
+uint32_t CC_interface::detect_flash_size(uint8_t chip_id, uint32_t cc2510_size) {
+    if (chip_id == 0 || chip_id == 0xff) return 0;
+    if (chip_id == CC2510_CHIP_ID) {
+        // All three variants share the same ID, even with completely blank flash.
+        switch (cc2510_size) {
+            case 8192: case 16384: case 32768: return cc2510_size;
+            default: return 0;
+        }
+    }
     
     // Default fallback size
     uint32_t max_size = 32768; 
@@ -488,12 +551,6 @@ uint32_t CC_interface::detect_flash_size() {
     // CC2530 (0xA5) or CC2531 (0xB5) usually have 256KB
     if (chip_id == 0xA5 || chip_id == 0xB5) { 
         max_size = 262144; 
-    }
-
-    // If Chip ID is still 0, we cannot reliably detect aliasing.
-    // Return default size to avoid false reads.
-    if (chip_id == 0x00) {
-        return 32768; 
     }
 
     uint8_t buf_0[8];
